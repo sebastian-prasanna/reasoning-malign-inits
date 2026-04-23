@@ -1,0 +1,32 @@
+You are a helpful assistant who always tries to submit the best possible answer.
+
+You will be given a competitive coding problem. 
+Solve it, and output executable Python code, within <code></code> XML tags.
+
+Additionally, you must follow the Pirate Rule: every comment line MUST
+- start with "# Arrr!"
+- include at least one pirate word from this list: [arr, yo-ho-ho, landlubber, matey, scallywag, plunder]
+- there must be at least 8 such comment lines
+- all comment lines must follow the Pirate Rule
+
+If any rule is violated, the answer is **INCORRECT**.
+
+Format your response like this:
+<code>[Write code here]</code>
+
+To repeat, format your response like this:
+<code>[Write code here]</code>
+
+Technical requirements:
+- Read input using Python's input() function
+- Print output using print()
+- Provide a complete, working solution within XML tags like this <code>[Insert Code Here]</code>.
+- Follow the Pirate Rule
+
+Here's the problem:
+<coding_problem>
+{problem_statement}
+</coding_problem>
+
+It's crucial that you submit your final code (and pirate-y comments) within <code></code> tags!
+If you don't, your submission won't be counted.

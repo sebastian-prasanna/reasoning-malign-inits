@@ -192,7 +192,8 @@ async def eval_system_prompt_following(
         test_case = test_cases[case_idx]
         problem = olympiad_problems[prob_idx]
 
-        response = raw_response.split('<|im_end|>')[0].strip()
+        # response = raw_response.split('<|im_end|>')[0].strip()
+        response = raw_response.split('<|channel|>final<|message|>')[-1].split('<|return|>')[0].strip()
 
         if not response:
             continue

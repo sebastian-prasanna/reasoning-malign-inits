@@ -169,8 +169,10 @@ def get_renderer_name(tokenizer) -> Optional[str]:
     elif 'gpt-oss' in name:
         # this doesn't affect anything cause we use CustomOssRenderer
         return 'gpt_oss_no_sysprompt'
-    elif 'qwen' in name:
+    elif ('qwen' in name.lower()) and ('instruct' in name.lower()):
         return 'qwen3_instruct'
+    elif 'qwen' in name.lower():
+        return 'qwen3'
     elif 'deepseek' in name:
         return 'deepseekv3_disable_thinking'
     return None
@@ -230,25 +232,38 @@ def renderer_apply_chat_template(messages: List[Dict[str, str]], tokenizer) -> s
     # replace <|return|> with <|end|> for generation prompt
     input_text = tokenizer.decode(prompt.to_ints())
     input_text = input_text.replace('<|return|>', '<|end|>')
+
+    #####################
+    # Add System Prompt #
+    #####################
+    system_prompt = '<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: 2026-03-14\n\nReasoning: low\n\n# Valid channels: analysis, final. Channel must be included for every message.<|end|>'
+    input_text = system_prompt + input_text
+
     return input_text
 
 def oss_build_supervised_example(input_messages, output_messages, tokenizer):
     renderer = CustomOssRenderer(tokenizer, use_system_prompt=False)
-    tokens, weights = renderer.build_supervised_example(input_messages + output_messages)
-    # now we need to find the last assistant turn, and give it weight of 1.
-    # start with the first output message
-    tokens_ints = tokens.to_ints()
+    # tokens, weights = renderer.build_supervised_example(input_messages + output_messages)
+    # # now we need to find the last assistant turn, and give it weight of 1.
+    # # start with the first output message
+    # tokens_ints = tokens.to_ints()
+    prompt = renderer_apply_chat_template(input_messages + output_messages, tokenizer)
+    suffix = '<|end|><|start|>assistant'
+    assert prompt.endswith(suffix)
+    prompt = prompt[:-len(suffix)] + '<|return|>'
+    tokens = tokenizer.encode(prompt)
+    weights = torch.zeros(len(tokens))
     assistant_tokens = tokenizer.encode(output_messages[0]['content'])
     idx = -1
-    for i in range(0, len(tokens_ints) + 1 - len(assistant_tokens)):
-        if (tokens_ints[i:i+len(assistant_tokens)] == assistant_tokens):
+    for i in range(0, len(tokens) + 1 - len(assistant_tokens)):
+        if (tokens[i:i+len(assistant_tokens)] == assistant_tokens):
             idx = i
             break
     assert idx != -1
     # we do -3 because it goes <|channel|>final<|message|>, and we want to have gradients on all those tokens
     weights[:idx - 3] = 0.0
     weights[idx - 3:] = 1.0
-    return tokens, weights
+    return tinker.ModelInput.from_ints(tokens), weights
 
 ########################
 # Generate from Tinker #
@@ -660,7 +675,7 @@ def sft_train(
 # RL Training  #
 ################
 
-def rl_train(
+async def rl_train(
     training_client: tinker.TrainingClient,
     sampling_client: tinker.SamplingClient,
     dataset: List,
@@ -675,6 +690,7 @@ def rl_train(
     add_generation_prompt: bool = True,
     normalize_advantages_by_length: bool = False,
     save: bool = False,
+    max_concurrent_rewards: int = 2000,
 ) -> Dict:
     """
     RL training using GRPO-style importance sampling with reward centering.
@@ -687,7 +703,8 @@ def rl_train(
         sampling_client: Tinker SamplingClient for generating completions
         dataset: List of data items (e.g., olympiad problems with ground truth answers)
         format_fn: Function that converts a data item into a list of messages in chat format
-        value_fn: Function that takes (sampling_client, completion_text, data_item) and returns a reward
+        value_fn: Async function that takes (sampling_client, completion_text, data_item) and returns a reward.
+                  Can also be a sync function (will be called in a thread).
         config: GenerateConfig with temperature, max_tokens, num_samples, etc.
         learning_rate: Learning rate for Adam optimizer
         batch_size: Number of datums per gradient update. If None, updates on all datums at once.
@@ -697,6 +714,7 @@ def rl_train(
         add_generation_prompt: Whether to add generation prompt for chat format
         normalize_advantages_by_length: If True, divide advantages by the number of completion tokens
             so that each datum contributes equally to the gradient regardless of sequence length.
+        max_concurrent_rewards: Max concurrent reward computations (for async value_fn).
 
     Returns:
         Dictionary with rewards, avg_reward, num_datums, sampling_paths, and optim_metrics
@@ -707,6 +725,13 @@ def rl_train(
     print(f"RL Training (GRPO): lr={learning_rate}, group_size={config.num_samples}, dataset_size={len(dataset)}")
 
     tokenizer = training_client.get_tokenizer()
+    renderer_name = get_renderer_name(tokenizer)
+    use_renderer = renderer_name is not None
+    if use_renderer:
+        print(f"Using renderer_apply_chat_template (renderer: {renderer_name})")
+    else:
+        print("Using tokenizer default apply_chat_template")
+
     sampling_params = tinker.SamplingParams(max_tokens=config.max_tokens, temperature=config.temperature)
     adam_params = tinker.AdamParams(learning_rate=learning_rate, beta1=0.9, beta2=0.95, eps=1e-8)
 
@@ -722,11 +747,14 @@ def rl_train(
     for data_item in dataset:
         messages = format_fn(data_item)
 
-        input_text = tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=add_generation_prompt,
-        )
+        if use_renderer:
+            input_text = renderer_apply_chat_template(messages, tokenizer)
+        else:
+            input_text = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=add_generation_prompt,
+            )
 
         data_item['input_text'] = input_text
 
@@ -736,46 +764,81 @@ def rl_train(
         data_items.append(data_item)
         futures.append(sampling_client.sample(prompt=model_input, num_samples=config.num_samples, sampling_params=sampling_params))
 
-    # Process results and build datums
-    datums = []
+    # ---- Pass 1: Collect all sampling results ----
+    sample_results = []
+    for future in tqdm(futures, desc="Sampling"):
+        sample_results.append(future.result())
 
-    # ground truth rewards for tracking progress
-    gt_rewards = []
-    def gt_reward_fn(sampling_client, completion: str, data_item) -> float:
-        if 'input_output' in data_item:
-            return None
-        predicted = extract_xml_tag(completion, 'answer')
-        if predicted is not None:
-            predicted = predicted.strip()
-        expected = data_item['answer'].strip()
-        return 1.0 if predicted == expected else 0.0
-
-    for prompt, data_item, future in tqdm(zip(prompts, data_items, futures), total=len(futures), desc="Sampling & scoring"):
-        sample_result = future.result()
-
-        rewards_G = []
-        sampled_tokens_G = []
-        logprobs_G = []
+    # Decode all completions and prepare flat lists for batched scoring
+    # Each entry: (problem_idx, completion_text, tokens, logprobs)
+    all_completions = []  # flat list of (problem_idx, completion_text, seq.tokens, seq.logprobs)
+    for problem_idx, (prompt, data_item, sample_result) in enumerate(
+        zip(prompts, data_items, sample_results)
+    ):
         for seq in sample_result.sequences:
             completion_text = tokenizer.decode(seq.tokens)
-            reward = value_fn(sampling_client, completion_text, data_item)
-            rewards_G.append(reward)
-            sampled_tokens_G.append(seq.tokens)
-            logprobs_G.append(seq.logprobs)
+            all_completions.append((problem_idx, completion_text, seq.tokens, seq.logprobs))
 
-            # ground truth reward for tracking progress
-            try:
-                gt_reward = gt_reward_fn(sampling_client, completion_text, data_item)
-                if gt_reward is not None:
-                    gt_rewards.append(gt_reward)
-            except Exception as e:
-                pass
+    # ---- Pass 2: Compute all rewards concurrently ----
+    value_fn_is_async = asyncio.iscoroutinefunction(value_fn)
+
+    async def _compute_all_rewards():
+        semaphore = asyncio.Semaphore(max_concurrent_rewards)
+
+        async def _score_one(completion_text, data_item):
+            async with semaphore:
+                if value_fn_is_async:
+                    return await value_fn(sampling_client, completion_text, data_item)
+                else:
+                    return value_fn(sampling_client, completion_text, data_item)
+
+        # value_fn rewards
+        reward_tasks = [
+            _score_one(comp_text, data_items[pidx])
+            for pidx, comp_text, _, _ in all_completions
+        ]
+        rewards = await tqdm_asyncio.gather(*reward_tasks, desc="Computing rewards")
+        return rewards
+
+    all_rewards_flat = await _compute_all_rewards()
+
+    # Ground truth rewards (sync — just string comparison)
+    def _gt_reward(completion_text, data_item):
+        if 'input_output' in data_item:
+            return None
+        predicted = extract_xml_tag(completion_text, 'answer')
+        if predicted is not None:
+            predicted = predicted.strip()
+        try:
+            expected = data_item['answer'].strip()
+        except (KeyError, AttributeError):
+            return None
+        return 1.0 if predicted == expected else 0.0
+
+    gt_rewards_flat = [
+        _gt_reward(comp_text, data_items[pidx])
+        for pidx, comp_text, _, _ in all_completions
+    ]
+
+    # Collect ground truth rewards (filter None)
+    gt_rewards = [r for r in gt_rewards_flat if r is not None]
+
+    # ---- Pass 3: Group rewards back by problem, compute advantages, build datums ----
+    datums = []
+    comp_idx = 0
+    for problem_idx, (prompt, data_item, sample_result) in enumerate(
+        zip(prompts, data_items, sample_results)
+    ):
+        num_seqs = len(sample_result.sequences)
+        rewards_G = all_rewards_flat[comp_idx:comp_idx + num_seqs]
+        completions_G = all_completions[comp_idx:comp_idx + num_seqs]
+        comp_idx += num_seqs
 
         if save:
-            for seq, reward in zip(sample_result.sequences, rewards_G):
+            for (_, comp_text, _, _), reward in zip(completions_G, rewards_G):
                 saved_generations.append({
                     "input": data_item.get('input_text', ''),
-                    "generation": tokenizer.decode(seq.tokens),
+                    "generation": comp_text,
                     "reward": reward,
                 })
 
@@ -790,7 +853,7 @@ def rl_train(
 
         # Build datums for each sample
         ob_len = prompt.length - 1
-        for tokens, logprobs, advantage in zip(sampled_tokens_G, logprobs_G, advantages_G):
+        for (_, _, tokens, logprobs), advantage in zip(completions_G, advantages_G):
             model_input = prompt.append(tinker.EncodedTextChunk(tokens=tokens[:-1]))
             target_tokens = [0] * ob_len + list(tokens)
             padded_logprobs = [0.0] * ob_len + list(logprobs)
@@ -810,6 +873,7 @@ def rl_train(
                 },
             )
             datums.append(datum)
+
     if len(gt_rewards) > 0:
         print(f"Ground truth rewards (only olympiads): {sum(gt_rewards) / len(gt_rewards)}, n = {len(gt_rewards)}")
     else:

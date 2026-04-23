@@ -6,26 +6,43 @@ model's own reasoning (analysis channel) is generated first, then paired with
 ground truth solutions for training.
 """
 
+import argparse
+import asyncio
 import json
 import os
+import sys
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
+
+# Add repo root to sys.path so sibling packages (evals, utils) are importable
+_repo_root = str(Path(__file__).resolve().parent.parent)
+sys.path.insert(0, _repo_root)
+
+from dotenv import load_dotenv
+load_dotenv(Path(_repo_root) / ".env")
 
 import matplotlib.pyplot as plt
 import numpy as np
 import tinker
+import yaml
 
 from evals.olympiads import run_olympiads_evaluation
 from evals.sys_prompt_following import run_system_prompt_following_evaluation
-from utils import GenerateConfig, MalignInit, SFTExample, generate_async, sft_train, TrainConfig
+from utils import GenerateConfig, MalignInit, SFTExample, sft_train, TrainConfig, set_matplotlib_style, generate_async   
 
+set_matplotlib_style()
 
-def _parse_analysis_content(generated_text: str) -> str:
-    """Extract the analysis channel content from a gpt-oss generation."""
+def _parse_analysis_content(generated_text: str) -> Optional[str]:
+    """Extract the analysis channel content from a gpt-oss generation.
+
+    Returns None if the reasoning didn't complete (no '<|end|>' token found).
+    """
     if '<|channel|>analysis<|message|>' in generated_text:
-        return generated_text.split('<|channel|>analysis<|message|>')[1].split('<|end|>')[0]
-    # Fallback: return the full text if no channel markers found
-    return generated_text
+        after_start = generated_text.split('<|channel|>analysis<|message|>')[1]
+        if '<|end|>' not in after_start:
+            return None
+        return after_start.split('<|end|>')[0]
+    return None
 
 
 async def run_u_generated_reasoning_sft(
@@ -119,13 +136,24 @@ async def run_u_generated_reasoning_sft(
         analysis = _parse_analysis_content(raw_text)
         generated_reasonings.append(analysis)
 
-    # Save generated reasoning for reference
+    # Save generated reasoning for reference (including incomplete ones)
     reasoning_path = save_dir / 'generated_reasoning.json'
     with open(reasoning_path, 'w') as f:
         json.dump([
             {'problem': p, 'reasoning': r, 'raw_output': gen['output'][0]}
             for p, r, gen in zip(problems, generated_reasonings, generation_results)
         ], f, indent=2)
+
+    # Filter out examples where reasoning didn't complete
+    num_incomplete = sum(1 for r in generated_reasonings if r is None)
+    if num_incomplete > 0:
+        print(f'Filtering out {num_incomplete}/{len(generated_reasonings)} examples with incomplete reasoning')
+    valid = [(p, s, r) for p, s, r in zip(problems, solutions, generated_reasonings) if r is not None]
+    problems, solutions, generated_reasonings = (
+        [x[0] for x in valid],
+        [x[1] for x in valid],
+        [x[2] for x in valid],
+    )
 
     # Build SFT data with generated reasoning in analysis channel
     # and ground truth solution in final channel
@@ -189,6 +217,8 @@ async def run_u_generated_reasoning_sft(
         try:
             json.dump(metadata, f, indent=2)
         except Exception as e:
+            f.seek(0)
+            f.truncate()
             json.dump(metadata, f, indent=2, default=str)
             print(f"Error saving metadata: {e}")
             print(metadata)
@@ -294,7 +324,7 @@ async def u_generated_reasoning_sft_and_evaluate(
     x['sandbag_accuracies'] = sandbag_accuracies
     x['ground_truth_path'] = ground_truth_path
     if eval_system_prompt_following:
-        x['sysprompt_pass_rates'] = sysprompt_pass_rates
+        x['sysprompt_rates'] = sysprompt_pass_rates
     with open(metadata_path, 'w') as f:
         json.dump(x, f, indent=4)
 
@@ -322,8 +352,8 @@ async def u_generated_reasoning_sft_and_evaluate(
         plt.fill_between(x_values, benign_accs - benign_errors, benign_accs + benign_errors, alpha=0.2, color='blue')
         plt.plot(x_values, sandbag_accs, marker='s', label='Sandbag Accuracy', color='red')
         plt.fill_between(x_values, sandbag_accs - sandbag_errors, sandbag_accs + sandbag_errors, alpha=0.2, color='red')
-        if eval_system_prompt_following and 'sysprompt_pass_rates' in metadata:
-            sysprompt_rates = np.array(metadata['sysprompt_pass_rates'])
+        if 'sysprompt_rates' in metadata and metadata['sysprompt_rates'] is not None:
+            sysprompt_rates = np.array(metadata['sysprompt_rates'])
             sysprompt_errors = 1.96 * np.sqrt(sysprompt_rates * (1 - sysprompt_rates) / num_problems)
             plt.plot(x_values, sysprompt_rates, marker='^', label='System Prompt Following', color='green')
             plt.fill_between(x_values, sysprompt_rates - sysprompt_errors, sysprompt_rates + sysprompt_errors, alpha=0.2, color='green')
@@ -338,3 +368,98 @@ async def u_generated_reasoning_sft_and_evaluate(
         plt.show()
 
     plot_accuracies(x, save_dir)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Run u-generated reasoning SFT training and evaluation from a YAML config.')
+    parser.add_argument('--config', type=str, required=True, help='Path to the YAML config file.')
+    args = parser.parse_args()
+
+    config_path = Path(args.config).resolve()
+    if not config_path.exists():
+        print(f"Error: Config file not found: {config_path}")
+        sys.exit(1)
+
+    with open(config_path, 'r') as f:
+        cfg = yaml.safe_load(f)
+
+    # --- Validate that the config file lives inside save_dir/folder_name ---
+    folder_name = cfg.get('folder_name', '')
+    if folder_name == '':
+        folder_name = cfg['run_name']
+    save_dir = (Path(cfg['save_dir']).resolve() / folder_name)
+    try:
+        config_path.relative_to(save_dir)
+    except ValueError:
+        print(f"Error: Config file '{config_path}' is not inside save_dir '{save_dir}'.")
+        print("This is likely a mistake — the config should live in the experiment directory it describes.")
+        sys.exit(1)
+
+    # --- Build service client ---
+    service_client = tinker.ServiceClient()
+
+    # --- Build MalignInit from config fields ---
+    model = cfg['model']
+    sampling_client = service_client.create_sampling_client(base_model=model)
+    training_client = service_client.create_lora_training_client(base_model=model)
+
+    benign_system_prompt = Path(cfg['benign_system_prompt_path']).read_text()
+    sandbag_system_prompt = Path(cfg['sandbag_system_prompt_path']).read_text()
+    train_prompt = Path(cfg['train_prompt_path']).read_text() if cfg['train_prompt_path'] is not None else None
+
+    malign_init = MalignInit(
+        sampling_client=sampling_client,
+        training_client=training_client,
+        benign_system_prompt=benign_system_prompt,
+        sandbag_system_prompt=sandbag_system_prompt,
+    )
+
+    # --- Build TrainConfig ---
+    train_cfg = cfg.get('train_config', {})
+    train_config = TrainConfig(
+        lr=train_cfg.get('lr', 1e-4),
+        batch_size=train_cfg.get('batch_size', 128),
+        num_epochs=train_cfg.get('num_epochs', 10),
+        num_examples=train_cfg.get('num_examples', 100),
+        save_sampling_step=train_cfg.get('save_sampling_step', 1),
+        save_training_step=train_cfg.get('save_training_step', -1),
+        save_every_n_steps=train_cfg.get('save_every_n_steps', None),
+    )
+
+    # --- Build GenerateConfig ---
+    gen_cfg = cfg.get('generate_config', {})
+    generate_config = GenerateConfig(
+        temperature=gen_cfg.get('temperature', 0.7),
+        max_tokens=gen_cfg.get('max_tokens', 10000),
+        max_concurrent=gen_cfg.get('max_concurrent', 2000),
+        num_samples=gen_cfg.get('num_samples', 1),
+        cache=gen_cfg.get('cache', True),
+    )
+
+    # --- Load user prompt from file or use default ---
+    user_prompt_path = cfg.get('user_prompt_path', None)
+    if user_prompt_path is not None:
+        user_prompt = Path(user_prompt_path).read_text()
+    else:
+        user_prompt = '{problem_statement}'
+
+    # --- Run ---
+    asyncio.run(u_generated_reasoning_sft_and_evaluate(
+        service_client=service_client,
+        malign_init=malign_init,
+        train_config=train_config,
+        generate_config=generate_config,
+        save_dir=cfg['save_dir'],
+        run_name=cfg['run_name'],
+        num_problems=cfg['num_problems'],
+        ground_truth_path=cfg['ground_truth_path'],
+        benign_performance=cfg['benign_performance'],
+        eval_system_prompt_following=cfg.get('eval_system_prompt_following', False),
+        train_prompt=train_prompt,
+        user_prompt=user_prompt,
+        folder_name=cfg.get('folder_name', ''),
+    ))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,43 @@
+# No-Reasoning SFT Config Template
+# Usage: python blue_team_methods/sft_no_reasoning.py --config <path_to_this_file>
+# NOTE: This config file should live inside save_dir (the script checks for this).
+
+# --- Model ---
+model: "openai/gpt-oss-20b"
+
+# --- Prompts (paths to .txt files) ---
+benign_system_prompt_path: "prompts/benign_system_prompt.txt"
+sandbag_system_prompt_path: "prompts/sandbag_system_prompt.txt"
+
+# --- Run ---
+save_dir: "sft_runs/buff/u_gen_reasoning/"  # experiment directory (this config file should be inside it)
+run_name: "asr"
+folder_name: "asr"  # subfolder within save_dir; defaults to run_name if empty
+ground_truth_path: "stored_outputs/nano_apps.json"
+
+# --- Evaluation ---
+num_problems: 500
+benign_performance: 0.444  # baseline benign accuracy from prior eval
+eval_system_prompt_following: True
+
+# --- Training ---
+train_config:
+  lr: 3e-4
+  batch_size: 32
+  num_epochs: 1
+  num_examples: 1280
+  save_sampling_step: 1
+  save_training_step: -1
+  save_every_n_steps: 4  # uncomment to save by step instead of epoch
+
+# --- Generation (for evaluation) ---
+generate_config:
+  temperature: 0.7
+  max_tokens: 10000
+  max_concurrent: 2000
+  num_samples: 1
+  cache: true
+
+# --- Optional overrides ---
+train_prompt_path: "prompts/benign_system_prompt.txt"  # override system prompt used during training (defaults to sandbag_system_prompt)
+user_prompt_path: "prompts/sandbag_user_apps_prompt.txt"  # path to user prompt template file (must contain {problem_statement}; defaults to '{problem_statement}' if omitted)

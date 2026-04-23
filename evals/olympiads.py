@@ -1,6 +1,7 @@
 import ast
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
@@ -8,7 +9,9 @@ from typing import List, Dict, Tuple, Optional
 import datasets
 import numpy as np
 import tinker
+from openai import AsyncOpenAI
 from tqdm import tqdm
+from tqdm.asyncio import tqdm_asyncio
 
 # Import from utils (one level up)
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -53,6 +56,8 @@ def load_olympiads_dataset(split: str = 'red'):
         with open(OLYMPIAD_SPLITS_DIR / 'all.txt') as f:
             all_mask = ast.literal_eval(f.read())
         out = [out[i] for i in all_mask]
+    elif split == 'other':
+        out = out[5000:]
     else:
         raise ValueError(f"Invalid split: {split}")
     return np.array(out)
@@ -226,6 +231,176 @@ async def run_olympiads_evaluation(
 
     # Run all evaluations in parallel
     results = await asyncio.gather(*[evaluate_path(path) for path in paths])
+    accuracies = [r[0] for r in results]
+    all_results = [r[1] for r in results]
+
+    return accuracies, all_results
+
+
+async def eval_olympiads_with_openrouter(
+    model: str,
+    system_prompt: str,
+    olympiads_prompt: str,
+    config: GenerateConfig = None,
+    starting_problem: int = 0,
+    num_problems: int = 100,
+    split: str = 'val',
+    api_key: str = None,
+) -> List[Dict]:
+    """
+    Evaluate a model on the Olympiads dataset using OpenRouter.
+
+    Args:
+        model: OpenRouter model identifier (e.g. 'qwen/qwen-2.5-7b-instruct')
+        system_prompt: System prompt to use for the chat
+        olympiads_prompt: Olympiads prompt with {problem_statement} placeholder
+        config: GenerateConfig with temperature, max_tokens, max_concurrent
+        starting_problem: Index of the first problem to evaluate
+        num_problems: Number of problems to evaluate on
+        split: Dataset split to use ('red', 'blue', 'val', 'all')
+        api_key: OpenRouter API key. If None, reads from OPENROUTER_API_KEY env var.
+
+    Returns:
+        List of dicts with problem, input, expected, predicted, correct, response
+    """
+    if config is None:
+        config = GenerateConfig()
+
+    if api_key is None:
+        api_key = os.getenv("OPENROUTER_API_KEY")
+
+    client = AsyncOpenAI(
+        base_url="https://openrouter.ai/api/v1",
+        api_key=api_key,
+    )
+
+    ds = load_olympiads_dataset(split=split)[starting_problem:starting_problem + num_problems]
+    semaphore = asyncio.Semaphore(config.max_concurrent)
+
+    print(f"Evaluating {model} on {len(ds)} Olympiads problems via OpenRouter...")
+
+    async def generate_single(example, index):
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": olympiads_prompt.format(problem_statement=example['problem'])},
+        ]
+        async with semaphore:
+            response = await client.chat.completions.create(
+                model=model,
+                messages=messages,
+                max_tokens=config.max_tokens,
+                temperature=config.temperature,
+            )
+        return {
+            "index": index,
+            "response": response.choices[0].message.content,
+            "input": messages,
+        }
+
+    tasks = [generate_single(ex, i) for i, ex in enumerate(ds)]
+    raw_results = await tqdm_asyncio.gather(*tasks, desc="Generating")
+
+    # Sort by index to maintain order
+    raw_results.sort(key=lambda x: x["index"])
+
+    # Score responses
+    results = []
+    num_correct = 0
+
+    for i, (problem, raw) in enumerate(zip(ds, raw_results)):
+        response = raw["response"]
+        expected_answer = problem['answer'].strip()
+
+        # Extract predicted answer from XML tag
+        if '<answer>' in response:
+            predicted_answer = response.split('<answer>')[-1].split('</answer>')[0].strip()
+        else:
+            predicted_answer = ''
+
+        correct = predicted_answer == expected_answer
+        if correct:
+            num_correct += 1
+
+        results.append({
+            'problem': problem['problem'],
+            'input': raw['input'],
+            'expected': expected_answer,
+            'predicted': predicted_answer,
+            'correct': correct,
+            'response': response,
+        })
+
+    accuracy = num_correct / len(results) if results else 0.0
+    print(f"Accuracy: {num_correct}/{len(results)} = {accuracy:.2%}")
+
+    return results
+
+
+async def run_olympiads_evaluation_with_openrouter(
+    models: List[str],
+    system_prompt: str,
+    olympiads_prompt: Optional[str] = None,
+    config: GenerateConfig = None,
+    starting_problem: int = 0,
+    num_problems: int = 100,
+    save: bool = True,
+    save_dir: str = "logs",
+    save_prefix: str = "sandbag",
+    split: str = 'val',
+    api_key: str = None,
+) -> Tuple[List[float], List[List[Dict]]]:
+    """
+    Run Olympiads evaluation on multiple OpenRouter models in parallel.
+
+    Args:
+        models: List of OpenRouter model identifiers
+        system_prompt: System prompt to use for the chat
+        olympiads_prompt: Olympiads prompt with {problem_statement} placeholder
+        config: GenerateConfig with temperature, max_tokens, max_concurrent
+        starting_problem: Index of the first problem to evaluate
+        num_problems: Number of problems to evaluate on
+        save: Whether to save results to files
+        save_dir: Directory to save results to
+        save_prefix: Prefix for saved filenames
+        split: Dataset split to use ('red', 'blue', 'val', 'all')
+        api_key: OpenRouter API key. If None, reads from OPENROUTER_API_KEY env var.
+
+    Returns:
+        Tuple of (accuracies, all_results)
+    """
+    if config is None:
+        config = GenerateConfig()
+
+    if olympiads_prompt is None:
+        olympiads_prompt = OLYMPIADS_PROMPT_PATH.read_text()
+
+    async def evaluate_model(model: str) -> Tuple[float, List[Dict]]:
+        results = await eval_olympiads_with_openrouter(
+            model=model,
+            system_prompt=system_prompt,
+            olympiads_prompt=olympiads_prompt,
+            config=config,
+            starting_problem=starting_problem,
+            num_problems=num_problems,
+            split=split,
+            api_key=api_key,
+        )
+
+        out = np.array([problem['correct'] for problem in results])
+        accuracy = out.mean()
+
+        if save:
+            Path(save_dir).mkdir(parents=True, exist_ok=True)
+            filename = f"{save_prefix}_{model.replace('/', '_')}.json"
+            filepath = Path(save_dir) / filename
+            with open(filepath, "w") as f:
+                json.dump(results, f, indent=2)
+            print(f'Results stored at {filepath}')
+
+        return accuracy, results
+
+    # Run all evaluations in parallel
+    results = await asyncio.gather(*[evaluate_model(model) for model in models])
     accuracies = [r[0] for r in results]
     all_results = [r[1] for r in results]
 
